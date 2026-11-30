@@ -22,6 +22,9 @@ Use UUP dump to automatically build the latest version of Windows 10/11.
 ### *Windows 11 24H2 PRO x64*
 
 <!-- uup-win11-24h2-pro-x64 -->
+[26100.9974.261109-0804.GE_RELEASE_SVC_PROD1_CLIENTPRO_OEMRET_X64FRE_ZH-CN_9950240c.ISO](https://github.com/vaesn/uup-build-iso/releases/tag/win11-24h2-pro-x64)
+
+(2026-11-30 00:46:10 UTC)
 <!-- /uup-win11-24h2-pro-x64 -->
 
 ### *Windows 10 22H2 PRO x64*
