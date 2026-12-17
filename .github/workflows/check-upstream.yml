@@ -1,0 +1,259 @@
+name: Check-Upstream
+on:
+  schedule:
+    - cron: '37 */3 * * 3-6'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+permissions:
+  contents: write
+  actions: write
+env:
+  UPSTREAM_REPO: adavak/Win_ISO_Patching_Scripts
+  DOWNSTREAM_WORKFLOWS: >-
+    uup-build-win11-26h2-x64.yml,
+    uup-build-win10-22h2-x64.yml
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      updated:   ${{ steps.compare.outputs.updated }}
+      tag:       ${{ steps.release.outputs.tag }}
+      time:      ${{ steps.release.outputs.time }}
+      workflows: ${{ steps.list.outputs.json }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 1. Get upstream latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "查询上游 ${UPSTREAM_REPO} 的 latest release..."
+          if ! gh api "repos/${UPSTREAM_REPO}/releases/latest" \
+                 --jq '.tag_name + " " + .published_at' > /tmp/release.txt; then
+            echo "::error::无法获取上游 latest release"
+            exit 1
+          fi
+          TAG=$(awk '{print $1}' /tmp/release.txt)
+          TIME=$(awk '{print $2}' /tmp/release.txt)
+          if [ -z "$TAG" ] || [ -z "$TIME" ]; then
+            echo "::error::上游 release 返回为空: tag='$TAG' time='$TIME'"
+            exit 1
+          fi
+          echo "上游 Release: $TAG ($TIME)"
+          echo "tag=$TAG"   >> "$GITHUB_OUTPUT"
+          echo "time=$TIME" >> "$GITHUB_OUTPUT"
+
+      - name: 2. Get README last commit time
+        id: readme
+        run: |
+          set -euo pipefail
+          if git cat-file -e HEAD:README.md 2>/dev/null; then
+            TIME=$(git log -1 --format=%cI -- README.md)
+          else
+            TIME="1970-01-01T00:00:00Z"
+          fi
+          echo "README 最近提交时间: $TIME"
+          echo "time=$TIME" >> "$GITHUB_OUTPUT"
+
+      - name: 3. Compare timestamps
+        id: compare
+        run: |
+          set -euo pipefail
+          R_TIME="${{ steps.release.outputs.time }}"
+          M_TIME="${{ steps.readme.outputs.time }}"
+          if ! R=$(date -u -d "$R_TIME" +%s 2>/dev/null); then
+            echo "::error::无法解析上游发布时间: '$R_TIME'"; exit 1
+          fi
+          if ! M=$(date -u -d "$M_TIME" +%s 2>/dev/null); then
+            echo "::error::无法解析 README 提交时间: '$M_TIME'"; exit 1
+          fi
+          echo "上游时间戳(epoch): $R"
+          echo "本地时间戳(epoch): $M"
+          if [ "$R" -gt "$M" ]; then
+            echo "🚀 检测到新的上游 Release"
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "✅ 无更新，跳过下游触发"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 4. Parse downstream workflow list
+        id: list
+        run: |
+          set -euo pipefail
+          JSON=$(printf '%s' "$DOWNSTREAM_WORKFLOWS" \
+            | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+          echo "下游工作流列表: $JSON"
+          COUNT=$(printf '%s' "$JSON" | jq 'length')
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::DOWNSTREAM_WORKFLOWS 为空或解析失败"; exit 1
+          fi
+          echo "json=$JSON" >> "$GITHUB_OUTPUT"
+          
+      - name: 5. Delete past completed runs of this workflow
+        if: ${{ always() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "${{ github.workflow }}" \
+            --limit 20 \
+            --json databaseId,status \
+            --jq '.[] | select(.status=="completed") | .databaseId' | while read -r run_id; do
+              if [ -z "$run_id" ]; then continue; fi
+              if [ "$run_id" = "${{ github.run_id }}" ]; then continue; fi
+              gh run delete "$run_id" --repo "${{ github.repository }}" || true
+            done
+
+  trigger:
+    needs: check
+    if: needs.check.outputs.updated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Trigger downstream workflows (60s interval, 3x retry)
+        env:
+          WORKFLOWS: ${{ needs.check.outputs.workflows }}
+          TAG:  ${{ needs.check.outputs.tag }}
+          TIME: ${{ needs.check.outputs.time }}
+          REF:  ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WF_COUNT=$(printf '%s' "$WORKFLOWS" | jq 'length')
+          echo "共 $WF_COUNT 个下游，间隔 60s 串行触发"
+          FAILED=()
+
+          for i in $(seq 0 $((WF_COUNT - 1))); do
+            WF=$(printf '%s' "$WORKFLOWS" | jq -r ".[$i]")
+            echo "━━━ [$((i+1))/$WF_COUNT] 触发 $WF ━━━"
+
+            SUCCESS=false
+            for attempt in 1 2 3; do
+              if ERR=$(gh workflow run "$WF" \
+                    --repo "$REPO" --ref "$REF" \
+                    -f release_tag="$TAG" \
+                    -f release_time="$TIME" \
+                    -f triggered_by="release-check" 2>&1); then
+                echo "✅ $WF 触发成功（第 $attempt 次）"
+                SUCCESS=true
+                break
+              else
+                echo "⚠️ $WF 第 $attempt 次失败，错误信息如下："
+                echo "$ERR" | sed 's/^/  /'
+                sleep $((attempt * 5))
+              fi
+            done
+
+            if [ "$SUCCESS" != "true" ]; then
+              echo "::warning::$WF 触发失败（已重试 3 次）"
+              FAILED+=("$WF")
+            fi
+
+            if [ "$i" -lt $((WF_COUNT - 1)) ]; then
+              echo "⏳ 等待 60s..."
+              sleep 60
+            fi
+          done
+
+          if [ ${#FAILED[@]} -gt 0 ]; then
+            echo "::error::以下下游触发失败：${FAILED[*]}"
+            exit 1
+          fi
+          echo "✅ 全部 $WF_COUNT 个下游触发成功"
+
+  commit-marker:
+    needs: [check, trigger]
+    if: needs.check.outputs.updated == 'true' && needs.trigger.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Commit synced-release marker
+        env:
+          TAG:  ${{ needs.check.outputs.tag }}
+          TIME: ${{ needs.check.outputs.time }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ -f README.md ] || touch README.md
+          sed -i '/^<!-- synced-release:/d' README.md
+          sed -i "1i <!-- synced-release: ${TAG}, ${TIME} -->" README.md
+
+          git add README.md
+          if git diff --cached --quiet -- README.md; then
+            echo "README.md 未变化，跳过提交"; exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: synced upstream ${TAG}, ${TIME} [skip ci]"
+
+          for i in 1 2 3; do
+            if ! git pull --rebase origin "${GITHUB_REF_NAME}"; then
+              echo "⚠️ rebase 失败 (第 $i 次)，abort 后重试"
+              git rebase --abort 2>/dev/null || true
+              sleep $((i * 3)); continue
+            fi
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "✅ push 成功（第 $i 次）"; exit 0
+            fi
+            echo "⚠️ push 失败（第 $i 次），稍后重试"
+            sleep $((i * 3))
+          done
+          echo "::error::git push 失败（已重试 3 次）"; exit 1
+
+  summary:
+    needs: [check, trigger, commit-marker]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Render job summary
+        env:
+          UPSTREAM_REPO:  ${{ env.UPSTREAM_REPO }}
+          UPDATED:        ${{ needs.check.outputs.updated }}
+          TAG:            ${{ needs.check.outputs.tag }}
+          TIME:           ${{ needs.check.outputs.time }}
+          TRIGGER_RESULT: ${{ needs.trigger.result }}
+          MARKER_RESULT:  ${{ needs.commit-marker.result }}
+        run: |
+          set -euo pipefail
+          icon() {
+            case "${1:-}" in
+              success)   echo "✅ success" ;;
+              failure)   echo "❌ failure" ;;
+              cancelled) echo "⛔ cancelled" ;;
+              skipped)   echo "⏭️ skipped" ;;
+              "")        echo "—" ;;
+              *)         echo "$1" ;;
+            esac
+          }
+          {
+            echo "### 🔍 上游 Release 监测结果"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|------|-----|"
+            echo "| 上游仓库 | \`$UPSTREAM_REPO\` |"
+            echo "| Latest Release | \`$TAG\` |"
+            echo "| 发布时间 | \`$TIME\` |"
+            echo "| 是否触发下游 | \`$UPDATED\` |"
+            echo "| 触发结果 | $(icon "$TRIGGER_RESULT") |"
+            echo "| marker 提交 | $(icon "$MARKER_RESULT") |"
+          } >> "$GITHUB_STEP_SUMMARY"
